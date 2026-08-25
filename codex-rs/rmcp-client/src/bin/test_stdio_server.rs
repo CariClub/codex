@@ -51,6 +51,8 @@ const SANDBOX_STATE_META_CAPABILITY: &str = "codex/sandbox-state-meta";
 const SMALL_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const APP_ONLY_CWD_MARKER_FILE_ENV: &str = "MCP_TEST_APP_ONLY_CWD_MARKER_FILE";
 const DYNAMIC_SERVER_METADATA_ENV: &str = "MCP_TEST_DYNAMIC_SERVER_METADATA";
+const EOF_DELAY_MS_ENV: &str = "MCP_TEST_EOF_DELAY_MS";
+const EOF_MARKER_FILE_ENV: &str = "MCP_TEST_EOF_MARKER_FILE";
 const INITIALIZE_BARRIER_FILE_ENV: &str = "MCP_TEST_INITIALIZE_BARRIER_FILE";
 const SERVER_INSTRUCTIONS_ENV: &str = "MCP_TEST_SERVER_INSTRUCTIONS";
 
@@ -1032,6 +1034,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sleep(Duration::from_millis(/*millis*/ 20)).await;
             }
         } => std::process::exit(0),
+    }
+    if let Some(marker_file) = std::env::var_os(EOF_MARKER_FILE_ENV) {
+        std::fs::write(marker_file, "stdin closed")?;
+    }
+    if let Ok(delay_ms) = std::env::var(EOF_DELAY_MS_ENV) {
+        sleep(Duration::from_millis(delay_ms.parse()?)).await;
     }
     // Drain background tasks to ensure clean shutdown.
     task::yield_now().await;

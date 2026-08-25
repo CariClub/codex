@@ -56,6 +56,7 @@ use rmcp::service::RoleClient;
 use rmcp::service::RunningService;
 use rmcp::transport::AuthorizationManager;
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::Transport;
 use rmcp::transport::auth::AuthClient;
 use rmcp::transport::auth::AuthError;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -966,13 +967,34 @@ impl RmcpClient {
             std::mem::replace(&mut *guard, ClientState::Closed)
         };
 
-        if let Some(process) = &self.stdio_process
-            && let Err(error) = process.terminate().await
-        {
-            warn!("failed to terminate MCP stdio server process: {error}");
+        match previous_state {
+            ClientState::Connecting {
+                transport: Some(PendingTransport::Stdio { mut transport }),
+            } => {
+                if let Err(error) = transport.close().await {
+                    warn!("failed to close MCP stdio transport: {error}");
+                }
+            }
+            ClientState::Ready { service, .. } => {
+                service.cancellation_token().cancel();
+                drop(service);
+            }
+            ClientState::Connecting { .. } | ClientState::Closed => {}
         }
 
-        drop(previous_state);
+        let Some(process) = &self.stdio_process else {
+            return;
+        };
+        if time::timeout(Duration::from_secs(20), process.wait_for_shutdown())
+            .await
+            .is_err()
+        {
+            warn!("timed out waiting for MCP stdio transport shutdown; terminating process");
+            if let Err(error) = process.terminate().await {
+                warn!("failed to terminate MCP stdio server process: {error}");
+            }
+            process.mark_shutdown_complete();
+        }
     }
 
     /// This should be called after every tool call so that if a given tool call triggered

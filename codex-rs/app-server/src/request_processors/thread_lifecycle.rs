@@ -9,6 +9,7 @@ use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::protocol::ThreadHistoryMode;
 
 pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(30 * 60);
+const THREAD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
@@ -225,18 +226,22 @@ pub(super) async fn ensure_listener_task_running(
     thread_state: Arc<Mutex<ThreadState>>,
 ) -> Result<(), JSONRPCErrorError> {
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
-    let Some(mut unloading_state) = UnloadingState::new(
-        &listener_task_context,
-        conversation_id,
-        THREAD_UNLOADING_DELAY,
-    )
-    .await
+    let config = conversation.config().await;
+    // Ephemeral helper threads (for example title generation) have no durable
+    // state to keep warm. Once their client unsubscribes, retaining the normal
+    // idle grace period also retains a complete per-thread MCP connection set.
+    let unloading_delay = if config.ephemeral {
+        Duration::ZERO
+    } else {
+        THREAD_UNLOADING_DELAY
+    };
+    let Some(mut unloading_state) =
+        UnloadingState::new(&listener_task_context, conversation_id, unloading_delay).await
     else {
         return Err(invalid_request(format!(
             "thread {conversation_id} is closing; retry after the thread is closed"
         )));
     };
-    let config = conversation.config().await;
     let environments = conversation.environment_selections().await;
     let watch_registration = listener_task_context
         .skills_watcher
@@ -437,7 +442,7 @@ pub(super) async fn ensure_listener_task_running(
 }
 
 pub(super) async fn wait_for_thread_shutdown(thread: &Arc<CodexThread>) -> ThreadShutdownResult {
-    match tokio::time::timeout(Duration::from_secs(10), thread.shutdown_and_wait()).await {
+    match tokio::time::timeout(THREAD_SHUTDOWN_TIMEOUT, thread.shutdown_and_wait()).await {
         Ok(Ok(())) => ThreadShutdownResult::Complete,
         Ok(Err(_)) => ThreadShutdownResult::SubmitFailed,
         Err(_) => ThreadShutdownResult::TimedOut,

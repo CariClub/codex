@@ -21,8 +21,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 #[cfg(unix)]
 use std::thread::sleep;
 #[cfg(unix)]
@@ -54,15 +56,17 @@ use rmcp::service::RoleClient;
 use rmcp::service::RxJsonRpcMessage;
 use rmcp::service::TxJsonRpcMessage;
 use rmcp::transport::Transport;
-use rmcp::transport::child_process::TokioChildProcess;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
+use tokio::sync::Notify;
+use tokio::sync::oneshot;
 use tracing::info;
 use tracing::warn;
 
 use crate::executor_process_transport::ExecutorProcessTransport;
 use crate::local_stdio_transport::LocalStdioTransport;
+use crate::local_stdio_transport::MAX_MCP_STDIO_LINE_BYTES;
 use crate::program_resolver;
 use crate::protocol_mode::McpProtocolMode;
 use crate::utils::create_env_for_mcp_server;
@@ -107,8 +111,7 @@ pub struct StdioServerTransport {
 }
 
 enum StdioServerTransportInner {
-    LocalLegacy(TokioChildProcess),
-    LocalModern(LocalStdioTransport),
+    Local(LocalStdioTransport),
     Executor(ExecutorProcessTransport),
 }
 
@@ -123,8 +126,7 @@ impl Transport<RoleClient> for StdioServerTransport {
         // wrapper keeps process placement private while leaving rmcp's send
         // semantics unchanged.
         match &mut self.inner {
-            StdioServerTransportInner::LocalLegacy(transport) => transport.send(item).boxed(),
-            StdioServerTransportInner::LocalModern(transport) => transport.send(item).boxed(),
+            StdioServerTransportInner::Local(transport) => transport.send(item).boxed(),
             StdioServerTransportInner::Executor(transport) => transport.send(item).boxed(),
         }
     }
@@ -134,18 +136,25 @@ impl Transport<RoleClient> for StdioServerTransport {
         // executor variant turns pushed process-output events back into the
         // line-delimited JSON stream expected by rmcp.
         match &mut self.inner {
-            StdioServerTransportInner::LocalLegacy(transport) => transport.receive().boxed(),
-            StdioServerTransportInner::LocalModern(transport) => transport.receive().boxed(),
+            StdioServerTransportInner::Local(transport) => transport.receive().boxed(),
             StdioServerTransportInner::Executor(transport) => transport.receive().boxed(),
         }
     }
 
     async fn close(&mut self) -> std::result::Result<(), Self::Error> {
-        self.process.terminate().await?;
         match &mut self.inner {
-            StdioServerTransportInner::LocalLegacy(transport) => transport.close().await,
-            StdioServerTransportInner::LocalModern(transport) => transport.close().await,
-            StdioServerTransportInner::Executor(transport) => transport.close().await,
+            StdioServerTransportInner::Local(transport) => {
+                let close_result = transport.close().await;
+                let terminate_result = self.process.terminate().await;
+                self.process.mark_shutdown_complete();
+                close_result.and(terminate_result)
+            }
+            StdioServerTransportInner::Executor(transport) => {
+                let terminate_result = self.process.terminate().await;
+                let close_result = transport.close().await;
+                self.process.mark_shutdown_complete();
+                terminate_result.and(close_result)
+            }
         }
     }
 }
@@ -190,6 +199,45 @@ pub struct LocalStdioServerLauncher {
     fallback_cwd: PathBuf,
 }
 
+struct LocalLaunchRequest {
+    command: StdioServerCommand,
+    fallback_cwd: PathBuf,
+    runtime_handle: tokio::runtime::Handle,
+    result_tx: oneshot::Sender<io::Result<StdioServerTransport>>,
+}
+
+/// Linux delivers `PR_SET_PDEATHSIG` when the thread that created the child
+/// exits. A process-lifetime launch thread therefore makes the signal track the
+/// app-server lifetime instead of a recyclable Tokio worker's lifetime.
+fn local_launch_sender() -> Result<&'static mpsc::Sender<LocalLaunchRequest>, Arc<str>> {
+    static LAUNCH_TX: OnceLock<Result<mpsc::Sender<LocalLaunchRequest>, Arc<str>>> =
+        OnceLock::new();
+    match LAUNCH_TX.get_or_init(|| {
+        let (launch_tx, launch_rx) = mpsc::channel::<LocalLaunchRequest>();
+        std::thread::Builder::new()
+            .name("codex-mcp-launcher".to_string())
+            .spawn(move || {
+                while let Ok(request) = launch_rx.recv() {
+                    let result = {
+                        // `tokio::process::Command::spawn` requires a runtime context even
+                        // though process creation itself is synchronous.
+                        let _runtime_guard = request.runtime_handle.enter();
+                        LocalStdioServerLauncher::launch_server(
+                            request.command,
+                            request.fallback_cwd,
+                        )
+                    };
+                    let _ = request.result_tx.send(result);
+                }
+            })
+            .map_err(|error| Arc::from(error.to_string()))?;
+        Ok(launch_tx)
+    }) {
+        Ok(launch_tx) => Ok(launch_tx),
+        Err(error) => Err(Arc::clone(error)),
+    }
+}
+
 impl LocalStdioServerLauncher {
     /// Creates a local stdio launcher.
     ///
@@ -205,13 +253,47 @@ impl StdioServerLauncher for LocalStdioServerLauncher {
         &self,
         command: StdioServerCommand,
     ) -> BoxFuture<'static, io::Result<StdioServerTransport>> {
-        let fallback_cwd = self.fallback_cwd.clone();
+        let launch_tx = match local_launch_sender() {
+            Ok(launch_tx) => launch_tx,
+            Err(error) => {
+                return async move {
+                    Err(io::Error::other(format!(
+                        "failed to start MCP launcher thread: {error}"
+                    )))
+                }
+                .boxed();
+            }
+        };
+        let runtime_handle = match tokio::runtime::Handle::try_current() {
+            Ok(runtime_handle) => runtime_handle,
+            Err(error) => {
+                return async move {
+                    Err(io::Error::other(format!(
+                        "MCP launch requested outside a Tokio runtime: {error}"
+                    )))
+                }
+                .boxed();
+            }
+        };
+        let (result_tx, result_rx) = oneshot::channel();
+        let request = LocalLaunchRequest {
+            command,
+            fallback_cwd: self.fallback_cwd.clone(),
+            runtime_handle,
+            result_tx,
+        };
+        if launch_tx.send(request).is_err() {
+            return async move {
+                Err(io::Error::other(
+                    "MCP launcher thread stopped before accepting a launch request",
+                ))
+            }
+            .boxed();
+        }
         async move {
-            // Keep synchronous program resolution and process creation from blocking the
-            // caller's startup deadline.
-            tokio::task::spawn_blocking(move || Self::launch_server(command, fallback_cwd))
+            result_rx
                 .await
-                .map_err(io::Error::other)?
+                .map_err(|_| io::Error::other("MCP launcher thread dropped its response"))?
         }
         .boxed()
     }
@@ -245,6 +327,8 @@ struct StdioServerProcessHandleInner {
     program_name: String,
     kind: StdioServerProcessKind,
     terminated: AtomicBool,
+    shutdown_complete: AtomicBool,
+    shutdown_complete_notify: Notify,
 }
 
 enum StdioServerProcessKind {
@@ -289,6 +373,17 @@ impl LocalStdioServerLauncher {
                 .args(&args);
             #[cfg(unix)]
             command.process_group(0);
+            #[cfg(target_os = "linux")]
+            {
+                let parent_pid = unsafe { libc::getpid() };
+                // SAFETY: the callback runs between fork and exec and only invokes the
+                // shared async-signal-safe parent-death setup helper.
+                unsafe {
+                    command.pre_exec(move || {
+                        codex_utils_pty::process_group::set_parent_death_signal(parent_pid)
+                    });
+                }
+            }
             command
         };
         #[cfg(windows)]
@@ -312,29 +407,18 @@ impl LocalStdioServerLauncher {
             Option<tokio::process::ChildStderr>,
             Option<u32>,
         )> {
-            match protocol_mode {
-                McpProtocolMode::Legacy => {
-                    let (transport, stderr) = TokioChildProcess::builder(command)
-                        .stderr(Stdio::piped())
-                        .spawn()?;
-                    let process_id = transport.id();
-                    Ok((
-                        StdioServerTransportInner::LocalLegacy(transport),
-                        stderr,
-                        process_id,
-                    ))
-                }
-                McpProtocolMode::V20260728 => {
-                    let (transport, stderr) =
-                        LocalStdioTransport::spawn(command, program_name.clone())?;
-                    let process_id = transport.id();
-                    Ok((
-                        StdioServerTransportInner::LocalModern(transport),
-                        stderr,
-                        process_id,
-                    ))
-                }
-            }
+            let max_line_bytes = match protocol_mode {
+                McpProtocolMode::Legacy => None,
+                McpProtocolMode::V20260728 => Some(MAX_MCP_STDIO_LINE_BYTES),
+            };
+            let (transport, stderr) =
+                LocalStdioTransport::spawn(command, program_name.clone(), max_line_bytes)?;
+            let process_id = transport.id();
+            Ok((
+                StdioServerTransportInner::Local(transport),
+                stderr,
+                process_id,
+            ))
         };
         let (transport, stderr, process_id) = spawn_transport(command)?;
         #[cfg(windows)]
@@ -458,6 +542,8 @@ impl StdioServerProcessHandle {
                 program_name,
                 kind: StdioServerProcessKind::Local(terminator),
                 terminated: AtomicBool::new(false),
+                shutdown_complete: AtomicBool::new(false),
+                shutdown_complete_notify: Notify::new(),
             }),
         }
     }
@@ -468,7 +554,28 @@ impl StdioServerProcessHandle {
                 program_name,
                 kind: StdioServerProcessKind::Executor(process),
                 terminated: AtomicBool::new(false),
+                shutdown_complete: AtomicBool::new(false),
+                shutdown_complete_notify: Notify::new(),
             }),
+        }
+    }
+
+    pub(crate) async fn wait_for_shutdown(&self) {
+        loop {
+            if self.inner.shutdown_complete.load(Ordering::Acquire) {
+                return;
+            }
+            let notified = self.inner.shutdown_complete_notify.notified();
+            if self.inner.shutdown_complete.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn mark_shutdown_complete(&self) {
+        if !self.inner.shutdown_complete.swap(true, Ordering::AcqRel) {
+            self.inner.shutdown_complete_notify.notify_waiters();
         }
     }
 
