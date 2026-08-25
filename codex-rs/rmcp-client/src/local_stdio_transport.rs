@@ -32,12 +32,14 @@ pub(super) struct LocalStdioTransport {
     stdout: BufReader<ChildStdout>,
     pending_line: Vec<u8>,
     program_name: String,
+    max_line_bytes: Option<usize>,
 }
 
 impl LocalStdioTransport {
     pub(super) fn spawn(
         mut command: Command,
         program_name: String,
+        max_line_bytes: Option<usize>,
     ) -> io::Result<(Self, Option<ChildStderr>)> {
         command
             .stdin(Stdio::piped())
@@ -61,6 +63,7 @@ impl LocalStdioTransport {
                 stdout: BufReader::new(stdout),
                 pending_line: Vec::new(),
                 program_name,
+                max_line_bytes,
             },
             stderr,
         ))
@@ -92,7 +95,9 @@ impl LocalStdioTransport {
 
             let newline = memchr(b'\n', bytes);
             let content_len = newline.unwrap_or(bytes.len());
-            if content_len > MAX_MCP_STDIO_LINE_BYTES.saturating_sub(self.pending_line.len()) {
+            if self.max_line_bytes.is_some_and(|max_line_bytes| {
+                content_len > max_line_bytes.saturating_sub(self.pending_line.len())
+            }) {
                 warn!(
                     "MCP stdio line exceeds {MAX_MCP_STDIO_LINE_BYTES} bytes ({}); closing transport",
                     self.program_name
@@ -159,7 +164,7 @@ impl Transport<RoleClient> for LocalStdioTransport {
 
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.stdin.lock().await.take();
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+        match tokio::time::timeout(Duration::from_secs(15), self.child.wait()).await {
             Ok(status) => {
                 status?;
                 Ok(())

@@ -827,9 +827,11 @@ impl McpConnectionSet {
             .collect::<Vec<_>>();
         // Keep cleanup alive if an interrupt cancels the refresh that requested it.
         let shutdown_task = tokio::spawn(async move {
+            let mut shutdowns = JoinSet::new();
             for connection in connections {
-                connection.shutdown().await;
+                shutdowns.spawn(async move { connection.shutdown().await });
             }
+            shutdowns.join_all().await;
         });
         if let Err(error) = shutdown_task.await {
             warn!("MCP client shutdown task failed: {error}");

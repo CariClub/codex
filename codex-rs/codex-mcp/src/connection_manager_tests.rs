@@ -3118,6 +3118,67 @@ async fn shutdown_continues_after_caller_is_aborted() {
 }
 
 #[tokio::test]
+async fn shutdown_starts_all_connections_concurrently() {
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
+    let permission_profile = Constrained::allow_any(PermissionProfile::default());
+    let mut manager = McpConnectionSet::new_uninitialized(
+        &approval_policy,
+        &permission_profile,
+        /*prefix_mcp_tool_names*/ true,
+    );
+
+    for name in ["first", "second"] {
+        let started_tx = started_tx.clone();
+        let release = Arc::clone(&release);
+        let blocking_client = async move {
+            started_tx
+                .send(name)
+                .expect("shutdown observer should still be receiving");
+            release.notified().await;
+            Err(StartupOutcomeError::Cancelled)
+        }
+        .boxed()
+        .shared();
+        manager.insert_test_client(
+            name,
+            AsyncManagedClient {
+                client: blocking_client,
+                is_codex_apps_mcp_server: false,
+                cached_server_info: None,
+                codex_apps_tools_cache_context: None,
+                tool_catalog_cache_context: None,
+                startup_complete: Arc::new(AtomicBool::new(false)),
+                startup_reconnect: None,
+                cancel_token: CancellationToken::new(),
+            },
+        );
+    }
+    drop(started_tx);
+
+    let shutdown_task = tokio::spawn(async move { manager.shutdown().await });
+    let first = tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("first connection shutdown should start")
+        .expect("first connection name should be available");
+    let second = tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("second connection shutdown should start without releasing the first")
+        .expect("second connection name should be available");
+    assert_eq!(
+        HashSet::from([first, second]),
+        HashSet::from(["first", "second"])
+    );
+
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(1), shutdown_task)
+        .await
+        .expect("concurrent shutdown should finish after release")
+        .expect("shutdown task should not panic");
+}
+
+#[tokio::test]
 async fn list_all_tools_does_not_block_when_shared_codex_apps_cache_is_empty() {
     let codex_home = tempdir().expect("tempdir");
     let cache_context = create_codex_apps_tools_cache_context(
